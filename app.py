@@ -34,7 +34,7 @@ SHEETS = {
     "Categorie": ["tipo", "nome"],
     "Tesserati": ["id", "stagione", "tipo", "reparto", "cognome", "nome", "anno_nascita",
                   "provenienza", "telefono", "email", "iban", "compenso_stagione",
-                  "stato", "note"],
+                  "stato", "note", "data_uscita", "compenso_finale"],
     "Voci_Contratto": ["id", "stagione", "tesserato_id", "voce", "importo", "note"],
     "Pagamenti": ["id", "data", "stagione", "tesserato_id", "mese_rif", "voce", "importo",
                   "metodo", "note", "utente", "mov_id", "migrato"],   # archivio: dal 2° rilascio tutto è in Movimenti
@@ -47,15 +47,22 @@ SHEETS = {
     "Sponsor": ["id", "stagione", "nome", "referente", "telefono", "importo_concordato", "note"],
     "Scadenze": ["id", "stagione", "tipo", "descrizione", "tesserato_id", "data_scadenza",
                  "stato", "note"],
+    "Partite": ["id", "stagione", "data", "competizione", "avversario", "casa_trasferta",
+                "gol_fatti", "gol_subiti", "note"],
+    "Tabellini": ["id", "stagione", "partita_id", "tesserato_id", "titolare", "minuti", "gol",
+                  "assist", "gialli", "rossi", "gol_subiti", "note"],
     "Log": ["timestamp", "utente", "azione", "foglio", "dettaglio"],
 }
-NUM_COLS = {"compenso_stagione", "importo", "pagato", "importo_concordato"}
+NUM_COLS = {"compenso_stagione", "importo", "pagato", "importo_concordato", "compenso_finale",
+            "gol_fatti", "gol_subiti", "minuti", "gol", "assist", "gialli", "rossi"}
+STATI = ["Attivo", "Infortunato", "Ceduto", "Svincolato"]
+STATI_USCITA = {"Ceduto", "Svincolato"}     # da questi stati il compenso smette di maturare
 
-PAGINE = ["Panoramica", "Rosa & Staff", "Cassa & Pagamenti", "Fornitori & Fatture",
+PAGINE = ["Panoramica", "Rosa & Staff", "Cassa & Pagamenti", "Statistiche", "Fornitori & Fatture",
           "Sponsor", "Scadenze", "Impostazioni"]
 # nomi di pagina delle versioni precedenti (ruoli già salvati nel foglio)
 PAGINE_ALIAS = {"Pagamenti": "Cassa & Pagamenti", "Cassa": "Cassa & Pagamenti"}
-ICONE = {"Panoramica": "🏟️", "Rosa & Staff": "👥", "Cassa & Pagamenti": "💰",
+ICONE = {"Panoramica": "🏟️", "Rosa & Staff": "👥", "Cassa & Pagamenti": "💰", "Statistiche": "📈",
          "Fornitori & Fatture": "🧾", "Sponsor": "🤝", "Scadenze": "📅", "Impostazioni": "⚙️"}
 
 # Tipi di categoria (tutte modificabili da Impostazioni → Categorie)
@@ -68,6 +75,7 @@ TIPI_CATEGORIA = {
     "SCADENZA": "Tipo scadenza",
     "METODO": "Metodo di pagamento",
     "FORNITORE": "Categoria fornitore",
+    "COMPETIZIONE": "Competizione (partite)",
 }
 CATEGORIE_DEFAULT = {
     "TESSERATO": ["Giocatore", "Allenatore", "Vice allenatore", "Preparatore atletico",
@@ -91,6 +99,7 @@ CATEGORIE_DEFAULT = {
     "METODO": ["Contanti", "Bonifico", "Carta / POS", "Assegno"],
     "FORNITORE": ["Materiale sportivo", "Ristorazione", "Alloggi", "Trasporti",
                   "Servizi medici", "Tecnologia", "Stampa / Grafica", "Altro"],
+    "COMPETIZIONE": ["Campionato", "Coppa", "Amichevole", "Torneo"],
 }
 # Voce contratto → categoria di uscita in cassa
 VOCE_TO_USCITA = {"Alloggio": "Alloggi", "Vitto": "Vitto / Ristoranti", "Volo / Viaggi": "Voli",
@@ -461,6 +470,8 @@ def ruolo_info():
     if not len(r):
         return {"pagine": ["Panoramica"], "modifica": False, "importi": False}
     r = r.iloc[0]
+    if u["ruolo"] == impostazione("ruolo_admin", "Presidente"):
+        return {"pagine": list(PAGINE), "modifica": True, "importi": True}
     pagine = []
     for p in str(r["pagine"]).split(","):
         p = PAGINE_ALIAS.get(p.strip(), p.strip())
@@ -780,7 +791,8 @@ def stemma():
 
 SOPRATITOLI = {"Panoramica": "Matchday finanziario", "Rosa & Staff": "La squadra",
                "Cassa & Pagamenti": "Registro unico", "Fornitori & Fatture": "Da pagare",
-               "Sponsor": "Partner", "Scadenze": "Calendario", "Impostazioni": "Configurazione"}
+               "Sponsor": "Partner", "Scadenze": "Calendario", "Impostazioni": "Configurazione",
+               "Statistiche": "Numeri di stagione"}
 
 
 def banner(titolo, sottotitolo=""):
@@ -845,6 +857,56 @@ def mesi_stagione():
     return out
 
 
+def periodo_stagione():
+    """(inizio, fine) della stagione selezionata."""
+    s = df("Stagioni")
+    r = s[s["stagione"] == st.session_state["stagione"]]
+    anno = int(st.session_state["stagione"][:4])
+    inizio = (parse_date(r.iloc[0]["data_inizio"]) if len(r) else None) or date(anno, 7, 1)
+    fine = (parse_date(r.iloc[0]["data_fine"]) if len(r) else None) or date(anno + 1, 6, 30)
+    return inizio, fine
+
+
+def compenso_dovuto(r, inizio, fine):
+    """Quanto spetta davvero del compenso annuo.
+    - Attivo / Infortunato: tutto il compenso.
+    - Ceduto / Svincolato: il compenso finale concordato, se c'è;
+      altrimenti la parte maturata fino alla data di uscita (in proporzione ai giorni)."""
+    comp = float(r["compenso_stagione"] or 0)
+    uscita = parse_date(r.get("data_uscita"))
+    if r.get("stato") not in STATI_USCITA or not uscita:
+        return comp, "intero", 0, 0
+    giorni_tot = (fine - inizio).days + 1
+    giorni = min(max((uscita - inizio).days + 1, 0), giorni_tot)
+    if float(r.get("compenso_finale") or 0) > 0:
+        return float(r["compenso_finale"]), "concordato", giorni, giorni_tot
+    return round(comp * giorni / giorni_tot, 2) if giorni_tot > 0 else comp, "maturato", giorni, giorni_tot
+
+
+def barrato(testo):
+    """R̶O̶S̶S̶I̶ – barrato che si vede anche dentro le tabelle."""
+    return "".join(ch + "\u0336" for ch in str(testo))
+
+
+def etichetta_stato(r):
+    if r.get("stato") in STATI_USCITA:
+        d = parse_date(r.get("data_uscita"))
+        return f"🔴 {str(r['stato']).upper()}" + (f" dal {d.strftime('%d/%m')}" if d else "")
+    return "🩹 Infortunato" if r.get("stato") == "Infortunato" else "Attivo"
+
+
+def tabella_rosa(df_vis, usciti, colonne_euro=()):
+    """Tabella con i ceduti/svincolati in rosso (il nome è già barrato)."""
+    def colora(riga):
+        rosso = usciti.get(riga.name, False)
+        return [f"color: {ROSSO}; background-color: rgba(255,93,115,.10)" if rosso else "" for _ in riga]
+    sty = df_vis.style.apply(colora, axis=1)
+    if colonne_euro:
+        sty = sty.format({c: (lambda x: "—" if pd.isna(x) else euro(x))
+                          for c in colonne_euro if c in df_vis.columns})
+    return sty
+
+
 def nome_completo(r):
     return f"{r['cognome']} {r['nome']}".strip()
 
@@ -871,7 +933,15 @@ def tesserati_con_saldi():
     t = stagione_corrente_df("Tesserati")
     if t.empty:
         return t.assign(extra=0.0, totale=0.0, pagato_diretto=0.0, pagato_terzi=0.0, pagato=0.0,
-                        residuo=0.0, spese_extra=0.0, costo_totale=0.0, nominativo="")
+                        residuo=0.0, spese_extra=0.0, costo_totale=0.0, nominativo="",
+                        compenso_dovuto=0.0, calcolo="", giorni=0, giorni_tot=0, risparmio=0.0)
+    inizio, fine = periodo_stagione()
+    calc = t.apply(lambda r: compenso_dovuto(r, inizio, fine), axis=1)
+    t["compenso_dovuto"] = calc.map(lambda x: x[0]).astype(float)
+    t["calcolo"] = calc.map(lambda x: x[1])
+    t["giorni"] = calc.map(lambda x: x[2])
+    t["giorni_tot"] = calc.map(lambda x: x[3])
+    t["risparmio"] = (t["compenso_stagione"] - t["compenso_dovuto"]).clip(lower=0)
     v = stagione_corrente_df("Voci_Contratto")
     sp = spese_per_tesserati()
     extra = v.groupby("tesserato_id")["importo"].sum()
@@ -879,7 +949,7 @@ def tesserati_con_saldi():
     terzi = sp[sp["nel_compenso"] == "SI"].groupby("tesserato_id")["importo"].sum()
     fuori = sp[sp["nel_compenso"] != "SI"].groupby("tesserato_id")["importo"].sum()
     t["extra"] = t["id"].map(extra).fillna(0.0)
-    t["totale"] = t["compenso_stagione"] + t["extra"]
+    t["totale"] = t["compenso_dovuto"] + t["extra"]       # quanto gli spetta davvero
     t["pagato_diretto"] = t["id"].map(pag).fillna(0.0)
     t["pagato_terzi"] = t["id"].map(terzi).fillna(0.0)          # scala dal compenso
     t["pagato"] = t["pagato_diretto"] + t["pagato_terzi"]
@@ -1180,8 +1250,18 @@ def form_tesserato(key, r=None, mostra_importi=True):
         comp = (c[0].number_input("Compenso stagione (€)", min_value=0.0, step=100.0,
                                   value=float(r.get("compenso_stagione", 0) or 0))
                 if mostra_importi else float(r.get("compenso_stagione", 0) or 0))
-        stati = ["Attivo", "Svincolato", "Ceduto", "Infortunato"]
-        stato = c[1].selectbox("Stato", stati, index=stati.index(r["stato"]) if r.get("stato") in stati else 0)
+        stato = c[1].selectbox("Stato", STATI, index=STATI.index(r["stato"]) if r.get("stato") in STATI else 0)
+        uscita = c[2].date_input("Data uscita (se ceduto / svincolato)", parse_date(r.get("data_uscita")),
+                                 format="DD/MM/YYYY")
+        fin_attuale = float(r.get("compenso_finale", 0) or 0)
+        if mostra_importi:
+            finale = st.number_input("Compenso finale concordato all'uscita (€) – lascia 0 per il calcolo "
+                                     "automatico in proporzione ai giorni", min_value=0.0, step=100.0,
+                                     value=fin_attuale)
+        else:
+            finale = fin_attuale
+        st.caption("Se metti **Ceduto** o **Svincolato** senza data, uso la data di oggi. "
+                   "Da quel giorno il compenso smette di maturare.")
         note = st.text_area("Note", r.get("note", ""), height=80)
         ok = st.form_submit_button("💾 Salva", type="primary")
     if ok:
@@ -1192,7 +1272,10 @@ def form_tesserato(key, r=None, mostra_importi=True):
                 "nome": nome.strip().upper(), "anno_nascita": anno.strip(),
                 "provenienza": prov.strip(), "telefono": tel.strip(), "email": mail.strip(),
                 "iban": iban.strip().replace(" ", "").upper(), "compenso_stagione": float(comp),
-                "stato": stato, "note": note.strip()}
+                "stato": stato, "note": note.strip(),
+                # uscita: data (oggi se manca) e compenso finale; tornando Attivo si azzerano
+                "data_uscita": ((uscita or oggi()).isoformat() if stato in STATI_USCITA else ""),
+                "compenso_finale": float(finale) if stato in STATI_USCITA else 0.0}
     return None
 
 
@@ -1219,26 +1302,33 @@ def pagina_rosa():
                 v = v[v["tipo"] != "Giocatore"]
             for rep in v["reparto"].unique():
                 g = v[v["reparto"] == rep].copy()
+                g["_out"] = g["stato"].isin(STATI_USCITA)
+                g = g.sort_values("_out", kind="stable")          # ceduti in fondo al reparto
                 g["Età"] = g["anno_nascita"].apply(
                     lambda a: anno_stg - int(a) if str(a).isdigit() else "")
+                g["stato"] = g.apply(etichetta_stato, axis=1)
+                g["nominativo"] = g.apply(lambda r: barrato(r["nominativo"]) if r["_out"] else r["nominativo"],
+                                          axis=1)
                 cols = {"nominativo": "Nominativo", "tipo": "Tipo", "anno_nascita": "Anno",
                         "Età": "Età", "provenienza": "Provenienza", "stato": "Stato"}
                 if imp:
-                    cols.update({"compenso_stagione": "Compenso", "extra": "Extra",
+                    cols.update({"compenso_stagione": "Compenso", "compenso_dovuto": "Dovuto", "extra": "Extra",
                                  "totale": "Totale", "pagato": "Pagato", "residuo": "Residuo",
                                  "costo_totale": "Totale speso"})
-                st.markdown(f"#### {rep}  <span style='opacity:.6;font-size:14px'>({len(g)})</span>",
-                            unsafe_allow_html=True)
-                st.dataframe(g[list(cols)].rename(columns=cols), hide_index=True,
-                             width="stretch",
-                             column_config={k: st.column_config.NumberColumn(format="€ %.2f")
-                                            for k in ["Compenso", "Extra", "Totale", "Pagato", "Residuo",
-                                                      "Totale speso"]})
+                n_out = int(g["_out"].sum())
+                extra_txt = f" · {n_out} uscit{'o' if n_out == 1 else 'i'}" if n_out else ""
+                st.markdown(f"#### {escape(rep)}  <span style='opacity:.6;font-size:14px'>"
+                            f"({len(g) - n_out}{extra_txt})</span>", unsafe_allow_html=True)
+                vis = g.reset_index(drop=True)
+                st.dataframe(tabella_rosa(vis[list(cols)].rename(columns=cols), vis["_out"].to_dict(),
+                                          ["Compenso", "Dovuto", "Extra", "Totale", "Pagato",
+                                           "Residuo", "Totale speso"]),
+                             hide_index=True, width="stretch")
             if imp:
                 c = st.columns(3)
-                kpi(c[0], "Totale contratti", euro(v["totale"].sum()))
+                kpi(c[0], "Totale dovuto", euro(v["totale"].sum()))
                 kpi(c[1], "Pagato", euro(v["pagato"].sum()), tono="pos")
-                kpi(c[2], "Residuo", euro(v["residuo"].sum()), tono="gold")
+                kpi(c[2], "Ancora da dare", euro(v["residuo"].clip(lower=0).sum()), tono="gold")
                 st.write("")
                 st.download_button("⬇️ Scarica rosa in Excel", to_excel({"Rosa": v.drop(columns=["id"])}),
                                    f"rosa_{st.session_state['stagione'].replace('/', '-')}.xlsx")
@@ -1264,12 +1354,30 @@ def pagina_rosa():
                                                  f"{t.set_index('id').loc[i, 'tipo']}")
         r = t[t["id"] == sel].iloc[0].to_dict()
         if imp:
+            if r["calcolo"] in ("maturato", "concordato"):
+                quando = fmt_data(r["data_uscita"])
+                if r["calcolo"] == "maturato":
+                    come = (f"maturato per <b>{r['giorni']}</b> giorni su <b>{r['giorni_tot']}</b> della stagione "
+                            f"→ <b>{euro(r['compenso_dovuto'])}</b> su {euro(r['compenso_stagione'])} annui")
+                else:
+                    come = (f"compenso finale <b>concordato</b>: <b>{euro(r['compenso_dovuto'])}</b> "
+                            f"invece di {euro(r['compenso_stagione'])} annui")
+                st.markdown(f"<div class='scad'><span class='pill' style='background:{ORO}'>"
+                            f"{escape(r['stato']).upper()} DAL {quando}</span>{come} · risparmio "
+                            f"<b>{euro(r['risparmio'])}</b></div>", unsafe_allow_html=True)
             st.markdown("#### 📑 Contratto")
             c = st.columns(4)
-            kpi(c[0], "Compenso", euro(r["compenso_stagione"]))
+            if r["calcolo"] == "intero":
+                kpi(c[0], "Compenso", euro(r["compenso_stagione"]), "annuo")
+            else:
+                kpi(c[0], "Compenso dovuto", euro(r["compenso_dovuto"]),
+                    f"{r['calcolo']} · annuo {euro(r['compenso_stagione'])}", "gold")
             kpi(c[1], "Voci extra a contratto", euro(r["extra"]), "alloggio, vitto, premi… pattuiti")
-            kpi(c[2], "Totale contratto", euro(r["totale"]))
-            kpi(c[3], "Residuo da pagare", euro(r["residuo"]), "sul contratto", "gold")
+            kpi(c[2], "Totale dovuto", euro(r["totale"]), "compenso + voci a contratto")
+            if r["residuo"] >= 0:
+                kpi(c[3], "Ancora da dare", euro(r["residuo"]), "dovuto − già pagato", "gold")
+            else:
+                kpi(c[3], "Pagato in più", euro(-r["residuo"]), "hai dato più del dovuto", "neg")
             st.markdown("#### 💸 Speso finora per lui")
             c = st.columns(4)
             kpi(c[0], "Pagato al giocatore", euro(r["pagato_diretto"]), "bonifico / contanti", "pos")
@@ -1302,7 +1410,8 @@ def pagina_rosa():
                         if st.button("Conferma tesserato", key=f"conf_{sel}"):
                             nuovo = {k: r[k] for k in SHEETS["Tesserati"]}
                             nuovo.update({"id": nuovo_id("T"), "stagione": dest,
-                                          "compenso_stagione": float(nuovo_comp), "stato": "Attivo"})
+                                          "compenso_stagione": float(nuovo_comp), "stato": "Attivo",
+                                          "data_uscita": "", "compenso_finale": 0.0})
                             aggiungi("Tesserati", nuovo)
                             st.success(f"Confermato per la stagione {dest}.")
                 with st.expander("🗑️ Elimina tesserato"):
@@ -1724,20 +1833,25 @@ def sezione_residui(t):
     if t.empty:
         st.caption("Nessun tesserato.")
         return
-    colonne = {"nominativo": "Nominativo", "tipo": "Tipo", "reparto": "Reparto",
-               "compenso_stagione": "Compenso", "extra": "Extra", "totale": "Totale contratto",
+    colonne = {"nominativo": "Nominativo", "tipo": "Tipo", "stato": "Stato",
+               "compenso_stagione": "Compenso annuo", "compenso_dovuto": "Compenso dovuto",
+               "extra": "Extra", "totale": "Totale dovuto",
                "pagato_diretto": "Pagato al giocatore", "pagato_terzi": "Pagato a strutture (nel compenso)",
                "residuo": "Residuo", "spese_extra": "Spese extra società", "costo_totale": "Costo totale"}
     v = t[list(colonne)].rename(columns=colonne)
     st.dataframe(v, hide_index=True, width="stretch",
                  column_config={k: st.column_config.NumberColumn(format="€ %.2f")
                                 for k in list(colonne.values())[3:]})
-    st.caption("**Residuo** = totale contratto − pagato al giocatore − pagato a strutture *nel compenso*. "
+    st.caption("**Compenso dovuto**: per chi è *Ceduto* o *Svincolato* è la parte maturata fino alla data di "
+               "uscita (o il compenso finale concordato). **Residuo** negativo = gli hai dato più del dovuto. "
+               "**Residuo** = totale dovuto − pagato al giocatore − pagato a strutture *nel compenso*. "
                "Le **spese extra** non toccano il residuo ma entrano nel **costo totale** del giocatore.")
     c = st.columns(4)
-    kpi(c[0], "Totale contratti", euro(t["totale"].sum()))
+    kpi(c[0], "Totale dovuto", euro(t["totale"].sum()),
+        f"risparmio uscite {euro(t['risparmio'].sum())}" if t["risparmio"].sum() > 0 else "")
     kpi(c[1], "Pagato (diretto + strutture)", euro(t["pagato"].sum()), tono="pos")
-    kpi(c[2], "Residuo", euro(t["residuo"].sum()), tono="gold")
+    kpi(c[2], "Ancora da dare", euro(t["residuo"].clip(lower=0).sum()),
+        f"pagato in più {euro(-t['residuo'].clip(upper=0).sum())}" if (t["residuo"] < 0).any() else "", "gold")
     kpi(c[3], "Spese extra società", euro(t["spese_extra"].sum()), "fuori compenso", "neg")
     st.write("")
     st.download_button("⬇️ Scarica residui", to_excel({"Residui": v}), "residui.xlsx")
@@ -1796,7 +1910,7 @@ def sezione_totale_per_giocatore(t):
         out = out.merge(det, left_on="id", right_index=True, how="left").fillna({c: 0.0 for c in cat_cols})
     out = out.sort_values("costo_totale", ascending=False).drop(columns="id")
     nomi_col = {"nominativo": "Nominativo", "tipo": "Tipo", "reparto": "Reparto",
-                "totale": "Totale contratto", "pagato_diretto": "Pagato al giocatore",
+                "totale": "Totale dovuto", "pagato_diretto": "Pagato al giocatore",
                 "pagato_terzi": "Strutture nel compenso", "spese_extra": "Extra fuori contratto",
                 "costo_totale": "TOTALE SPESO", "residuo": "Residuo da pagare"}
     out = out.rename(columns=nomi_col)
@@ -1871,6 +1985,453 @@ def sezione_pagati_strutture(nomi):
                 avviso("✅ Scelta aggiornata.")
                 st.rerun()
             st.caption("Per eliminarlo: scheda **📒 Movimenti → Elimina un movimento**.")
+
+
+# ════════════════════════════════════════════════════════════════════
+# STATISTICHE  (fogli Partite + Tabellini)
+# ════════════════════════════════════════════════════════════════════
+COLORI_ESITO = {"V": NEON, "N": ORO, "P": ROSSO}
+
+
+def partite_stagione():
+    p = stagione_corrente_df("Partite")
+    if p.empty:
+        return p.assign(d=None, esito="", punti=0, risultato="")
+    p["d"] = p["data"].apply(parse_date)
+    p["esito"] = p.apply(lambda r: "V" if r["gol_fatti"] > r["gol_subiti"] else
+                         ("N" if r["gol_fatti"] == r["gol_subiti"] else "P"), axis=1)
+    p["punti"] = p["esito"].map({"V": 3, "N": 1, "P": 0})
+    p["risultato"] = p.apply(lambda r: f"{int(r['gol_fatti'])}-{int(r['gol_subiti'])}", axis=1)
+    return p.sort_values("d", na_position="last")
+
+
+def stat_giocatori(t, partite):
+    """Totali per tesserato dai tabellini delle partite filtrate."""
+    tb = stagione_corrente_df("Tabellini")
+    tb = tb[tb["partita_id"].isin(partite["id"])] if len(partite) else tb.iloc[0:0]
+    g = t[t["tipo"] == "Giocatore"][["id", "nominativo", "reparto", "stato", "data_uscita",
+                                     "costo_totale", "_out"]].copy()
+    extra_ids = set(tb["tesserato_id"]) - set(g["id"])          # staff/altri con tabellino
+    if extra_ids:
+        g = pd.concat([g, t[t["id"].isin(extra_ids)][g.columns]], ignore_index=True)
+    if len(tb):
+        tb["presenza"] = (tb["minuti"] > 0).astype(int)
+        tb["tit"] = (tb["titolare"] == "SI").astype(int)
+        # porta inviolata: portiere in campo e 0 gol subiti nella partita
+        pz = partite.set_index("id")["gol_subiti"]
+        tb["inviolata"] = ((tb["minuti"] > 0) & (tb["tesserato_id"].map(
+            t.set_index("id")["reparto"]).eq("Portieri")) & (tb["partita_id"].map(pz) == 0)).astype(int)
+        agg = tb.groupby("tesserato_id").agg(convocazioni=("id", "count"), presenze=("presenza", "sum"),
+                                             titolare=("tit", "sum"), minuti=("minuti", "sum"),
+                                             gol=("gol", "sum"), assist=("assist", "sum"),
+                                             gialli=("gialli", "sum"), rossi=("rossi", "sum"),
+                                             gol_subiti=("gol_subiti", "sum"), inviolate=("inviolata", "sum"))
+        g = g.merge(agg, left_on="id", right_index=True, how="left")
+    for c in ["convocazioni", "presenze", "titolare", "minuti", "gol", "assist", "gialli", "rossi",
+              "gol_subiti", "inviolate"]:
+        g[c] = g[c].fillna(0).astype(int) if c in g else 0
+    return g
+
+
+def pagina_statistiche():
+    banner("Statistiche", "risultati, giocatori e numeri economici")
+    t = tesserati_con_saldi()
+    t["_out"] = t["stato"].isin(STATI_USCITA) if len(t) else pd.Series(dtype=bool)
+    comp = ["Tutte"] + categorie("COMPETIZIONE")
+    f_comp = st.selectbox("Competizione", comp, index=_indice(comp, "Campionato") if
+                          (partite_stagione()["competizione"] == "Campionato").any() else 0, key="st_comp")
+    p = partite_stagione()
+    if f_comp != "Tutte" and len(p):
+        p = p[p["competizione"] == f_comp]
+    nomi_schede = ["⚽ Risultati", "👤 Giocatori", "📝 Partite e tabellini"]
+    if vede_importi():
+        nomi_schede.append("💶 Economiche")
+    schede = st.tabs(nomi_schede)
+    with schede[0]:
+        sezione_risultati(p)
+    with schede[1]:
+        sezione_stat_giocatori(t, p)
+    with schede[2]:
+        sezione_partite(t)
+    if vede_importi():
+        with schede[3]:
+            sezione_economiche(t, p)
+
+
+def _riga_rendimento(p):
+    g = len(p)
+    v, n, pp = (p["esito"] == "V").sum(), (p["esito"] == "N").sum(), (p["esito"] == "P").sum()
+    return {"G": g, "V": int(v), "N": int(n), "P": int(pp), "GF": int(p["gol_fatti"].sum()),
+            "GS": int(p["gol_subiti"].sum()), "DR": int(p["gol_fatti"].sum() - p["gol_subiti"].sum()),
+            "Punti": int(p["punti"].sum())}
+
+
+def sezione_risultati(p):
+    if p.empty:
+        st.info("Nessuna partita inserita. Aggiungila da **📝 Partite e tabellini**.")
+        return
+    r = _riga_rendimento(p)
+    c = st.columns(4)
+    kpi(c[0], "Partite", r["G"], f"{r['V']} V · {r['N']} N · {r['P']} P")
+    kpi(c[1], "Punti", r["Punti"], f"media {r['Punti'] / r['G']:.2f} a partita", "gold")
+    kpi(c[2], "Gol fatti", r["GF"], f"media {r['GF'] / r['G']:.2f}", "pos")
+    kpi(c[3], "Gol subiti", r["GS"], f"differenza reti {r['DR']:+d}", "neg")
+    ultime = p.tail(5)
+    pillole = "".join(f"<span class='pill' style='background:{COLORI_ESITO[e]};margin-right:6px'>{e}</span>"
+                      for e in ultime["esito"])
+    st.markdown(f"<div class='scad'><b>ULTIME {len(ultime)}</b> {pillole}</div>", unsafe_allow_html=True)
+
+    c1, c2 = st.columns([1.3, 1])
+    with c1:
+        st.markdown("#### Andamento punti")
+        q = p.reset_index(drop=True).copy()
+        q["n"] = q.index + 1
+        q["Punti totali"] = q["punti"].cumsum()
+        q["Partita"] = q.apply(lambda r: f"{r['n']}ª {r['avversario']} {r['risultato']}", axis=1)
+        ch = alt.Chart(q).mark_line(point=True, color=NEON, strokeWidth=3).encode(
+            x=alt.X("n:O", title="Giornata", axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("Punti totali:Q", title=None),
+            tooltip=["Partita", "Punti totali"])
+        st.altair_chart(grafico_tema(ch.properties(height=260)), width="stretch")
+    with c2:
+        st.markdown("#### Casa e trasferta")
+        righe = []
+        for lato in ["Casa", "Trasferta"]:
+            x = p[p["casa_trasferta"] == lato]
+            if len(x):
+                righe.append({"": f"{'🏠' if lato == 'Casa' else '🚌'} {lato}", **_riga_rendimento(x)})
+        righe.append({"": "Totale", **r})
+        st.dataframe(pd.DataFrame(righe), hide_index=True, width="stretch")
+
+    st.markdown("#### Partite")
+    out = p.assign(Data=p["data"].apply(fmt_data),
+                   Esito=p["esito"].map({"V": "🟢 Vittoria", "N": "🟡 Pareggio", "P": "🔴 Sconfitta"}),
+                   Dove=p["casa_trasferta"].map({"Casa": "🏠 Casa", "Trasferta": "🚌 Trasferta"}))
+    st.dataframe(out.iloc[::-1][["Data", "competizione", "Dove", "avversario", "risultato", "Esito", "note"]]
+                 .rename(columns={"competizione": "Competizione", "avversario": "Avversario",
+                                  "risultato": "Risultato", "note": "Note"}),
+                 hide_index=True, width="stretch")
+
+
+def sezione_stat_giocatori(t, p):
+    if t.empty:
+        st.caption("Nessun tesserato.")
+        return
+    g = stat_giocatori(t, p)
+    if p.empty:
+        st.info("I numeri dei giocatori si riempiono quando inserisci i **tabellini** delle partite.")
+    c = st.columns(4)
+    top = g.sort_values(["gol", "assist"], ascending=False).head(1)
+    kpi(c[0], "Capocannoniere", escape(top.iloc[0]["nominativo"]) if len(top) and top.iloc[0]["gol"] else "—",
+        f"{int(top.iloc[0]['gol'])} gol" if len(top) else "", "pos")
+    pres = g.sort_values("minuti", ascending=False).head(1)
+    kpi(c[1], "Più minuti", escape(pres.iloc[0]["nominativo"]) if len(pres) and pres.iloc[0]["minuti"] else "—",
+        f"{int(pres.iloc[0]['minuti'])}' in {int(pres.iloc[0]['presenze'])} presenze" if len(pres) else "", "ciano")
+    kpi(c[2], "Gol dei giocatori", int(g["gol"].sum()), f"{int(g['assist'].sum())} assist")
+    kpi(c[3], "Cartellini", f"{int(g['gialli'].sum())} 🟨 · {int(g['rossi'].sum())} 🟥", tono="neg")
+    st.write("")
+    ordine = st.radio("Ordina per", ["Gol", "Presenze", "Minuti", "Assist", "Cartellini"], horizontal=True,
+                      key="st_ord")
+    chiave = {"Gol": ["gol", "assist"], "Presenze": ["presenze", "minuti"], "Minuti": ["minuti"],
+              "Assist": ["assist", "gol"], "Cartellini": ["rossi", "gialli"]}[ordine]
+    g = g.sort_values(chiave, ascending=False).reset_index(drop=True)
+    g["Gol/90'"] = (g["gol"] * 90 / g["minuti"].where(g["minuti"] > 0)).round(2).fillna(0)
+    g["Nominativo"] = g.apply(lambda r: barrato(r["nominativo"]) if r["_out"] else r["nominativo"], axis=1)
+    g["Stato"] = g.apply(etichetta_stato, axis=1)
+    cols = {"Nominativo": "Nominativo", "reparto": "Reparto", "Stato": "Stato", "convocazioni": "Convocato",
+            "presenze": "Presenze", "titolare": "Titolare", "minuti": "Minuti", "gol": "Gol", "assist": "Assist",
+            "Gol/90'": "Gol/90'", "gialli": "🟨", "rossi": "🟥"}
+    st.dataframe(tabella_rosa(g[list(cols)].rename(columns=cols), g["_out"].to_dict()),
+                 hide_index=True, width="stretch")
+
+    port = g[g["reparto"] == "Portieri"]
+    if len(port) and port["presenze"].sum():
+        st.markdown("#### Portieri")
+        port = port.assign(media=(port["gol_subiti"] / port["presenze"].where(port["presenze"] > 0)).round(2).fillna(0))
+        st.dataframe(port[["Nominativo", "presenze", "minuti", "gol_subiti", "media", "inviolate"]].rename(
+            columns={"presenze": "Presenze", "minuti": "Minuti", "gol_subiti": "Gol subiti",
+                     "media": "Media gol subiti", "inviolate": "Porta inviolata"}),
+            hide_index=True, width="stretch")
+
+    marc = g[g["gol"] > 0].sort_values("gol", ascending=False).head(10)
+    if len(marc):
+        st.markdown("#### Marcatori")
+        ch = alt.Chart(marc).mark_bar(color=NEON, cornerRadiusEnd=6, size=16).encode(
+            y=alt.Y("nominativo:N", sort="-x", title=None), x=alt.X("gol:Q", title=None),
+            tooltip=[alt.Tooltip("nominativo:N", title="Giocatore"), "gol", "assist", "presenze"])
+        st.altair_chart(grafico_tema(ch.properties(height=max(160, 30 * len(marc)))), width="stretch")
+    st.download_button("⬇️ Scarica statistiche giocatori (Excel)",
+                       to_excel({"Giocatori": g[list(cols)].assign(Nominativo=g["nominativo"])
+                                 .rename(columns=cols)}),
+                       f"statistiche_giocatori_{st.session_state['stagione'].replace('/', '-')}.xlsx")
+
+
+def _giocatori_per_partita(t, data_partita, gia):
+    """Chi può essere a tabellino: giocatori non ancora usciti a quella data + chi ha già un tabellino."""
+    def disponibile(r):
+        if r["tipo"] != "Giocatore":
+            return False
+        if r["stato"] in STATI_USCITA:
+            u = parse_date(r["data_uscita"])
+            return bool(u and data_partita and data_partita <= u)
+        return True
+    ok = t[t.apply(disponibile, axis=1) | t["id"].isin(gia)] if len(t) else t
+    return ordina_reparti(ok.copy())
+
+
+def sezione_partite(t):
+    tutte = partite_stagione()
+    if puo_modificare():
+        with st.expander("➕ Nuova partita", expanded=tutte.empty):
+            with st.form("nuova_partita", clear_on_submit=True):
+                c = st.columns([1, 1.2, 2, 1])
+                dt = c[0].date_input("Data", oggi(), format="DD/MM/YYYY")
+                comp = c[1].selectbox("Competizione", categorie("COMPETIZIONE"))
+                avv = c[2].text_input("Avversario *")
+                ct = c[3].selectbox("Dove", ["Casa", "Trasferta"])
+                c = st.columns([1, 1, 3])
+                gf = c[0].number_input("Gol fatti", min_value=0, step=1, value=0)
+                gs_ = c[1].number_input("Gol subiti", min_value=0, step=1, value=0)
+                note = c[2].text_input("Note")
+                if st.form_submit_button("💾 Salva partita", type="primary"):
+                    if not avv.strip():
+                        st.error("Scrivi l'avversario.")
+                    else:
+                        pid = nuovo_id("PT")
+                        aggiungi("Partite", {"id": pid, "stagione": st.session_state["stagione"],
+                                             "data": dt.isoformat(), "competizione": comp,
+                                             "avversario": avv.strip(), "casa_trasferta": ct,
+                                             "gol_fatti": int(gf), "gol_subiti": int(gs_), "note": note})
+                        st.session_state["tab_partita"] = pid
+                        avviso("✅ Partita salvata: ora compila il tabellino qui sotto.")
+                        st.rerun()
+    if tutte.empty:
+        st.caption("Nessuna partita.")
+        return
+    lista = tutte.iloc[::-1]
+    etich = {r["id"]: f"{fmt_data(r['data'])} – {r['avversario']} {r['risultato']} ({r['competizione']})"
+             for _, r in lista.iterrows()}
+    ids = list(etich)
+    pid = st.selectbox("Partita", ids, index=_indice(ids, st.session_state.get("tab_partita")),
+                       format_func=lambda i: etich[i], key="sel_partita")
+    par = tutte.set_index("id").loc[pid]
+    tb = stagione_corrente_df("Tabellini")
+    tb = tb[tb["partita_id"] == pid]
+    gioc = _giocatori_per_partita(t, par["d"], set(tb["tesserato_id"]))
+    st.markdown(f"#### Tabellino: {escape(par['avversario'])} {par['risultato']}")
+    if gioc.empty:
+        st.caption("Nessun giocatore in rosa.")
+        return
+    prec = tb.set_index("tesserato_id")
+    righe = []
+    for _, g in gioc.iterrows():
+        x = prec.loc[g["id"]] if g["id"] in prec.index else None
+        righe.append({"id": g["id"], "Giocatore": g["nominativo"], "Reparto": g["reparto"],
+                      "Convocato": x is not None, "Titolare": x is not None and x["titolare"] == "SI",
+                      "Minuti": int(x["minuti"]) if x is not None else 0,
+                      "Gol": int(x["gol"]) if x is not None else 0,
+                      "Assist": int(x["assist"]) if x is not None else 0,
+                      "Gialli": int(x["gialli"]) if x is not None else 0,
+                      "Rossi": int(x["rossi"]) if x is not None else 0,
+                      "Gol subiti": int(x["gol_subiti"]) if x is not None else 0})
+    base = pd.DataFrame(righe)
+    num = lambda lab, mx: st.column_config.NumberColumn(lab, min_value=0, max_value=mx, step=1)
+    ed = st.data_editor(
+        base, hide_index=True, width="stretch", key=f"ed_{pid}", disabled=["Giocatore", "Reparto"],
+        column_order=["Giocatore", "Reparto", "Convocato", "Titolare", "Minuti", "Gol", "Assist", "Gialli",
+                      "Rossi", "Gol subiti"],
+        column_config={"Convocato": st.column_config.CheckboxColumn("Convocato"),
+                       "Titolare": st.column_config.CheckboxColumn("Titolare"),
+                       "Minuti": num("Minuti", 130), "Gol": num("Gol", 20), "Assist": num("Assist", 20),
+                       "Gialli": num("🟨", 2), "Rossi": num("🟥", 1), "Gol subiti": num("Gol subiti (portiere)", 30)})
+    st.caption("Spunta **Convocato** per chi era in distinta; chi ha **minuti > 0** conta come presenza. "
+               "Chi gioca o segna viene messo tra i convocati in automatico.")
+    if not puo_modificare():
+        return
+    c = st.columns([1, 1, 2])
+    if c[0].button("💾 Salva tabellino", type="primary", key=f"salva_tb_{pid}"):
+        ed = ed.copy()
+        ed["id"] = base["id"].reindex(ed.index).values       # ogni riga resta legata al suo giocatore
+        for k in ["Minuti", "Gol", "Assist", "Gialli", "Rossi", "Gol subiti"]:
+            ed[k] = pd.to_numeric(ed[k], errors="coerce").fillna(0).astype(int)
+        ed["Convocato"] = ed["Convocato"].fillna(False).astype(bool)
+        ed["Titolare"] = ed["Titolare"].fillna(False).astype(bool)
+        attivi = ed[ed["Convocato"] | (ed[["Minuti", "Gol", "Assist", "Gialli", "Rossi"]].sum(axis=1) > 0)]
+        esistenti = tb.set_index("tesserato_id")["id"].to_dict()
+        nuovi, modifiche = [], {}
+        for _, r in attivi.iterrows():
+            rec = {"titolare": "SI" if r["Titolare"] else "NO", "minuti": int(r["Minuti"] or 0),
+                   "gol": int(r["Gol"] or 0), "assist": int(r["Assist"] or 0), "gialli": int(r["Gialli"] or 0),
+                   "rossi": int(r["Rossi"] or 0), "gol_subiti": int(r["Gol subiti"] or 0)}
+            if r["id"] in esistenti:
+                modifiche[esistenti[r["id"]]] = rec
+            else:
+                nuovi.append({"id": nuovo_id("TB"), "stagione": st.session_state["stagione"], "partita_id": pid,
+                              "tesserato_id": r["id"], "note": "", **rec})
+        aggiorna_molti("Tabellini", modifiche)
+        aggiungi_molti("Tabellini", nuovi)
+        for tid_, tbid in esistenti.items():          # tolti dalla distinta
+            if tid_ not in set(attivi["id"]):
+                elimina("Tabellini", tbid)
+        gol_tab = int(attivi["Gol"].sum())
+        msg = f"✅ Tabellino salvato: {len(attivi)} convocati."
+        if gol_tab != int(par["gol_fatti"]):
+            msg += f" Attenzione: gol nel tabellino {gol_tab}, risultato {int(par['gol_fatti'])} (autogol?)."
+        avviso(msg)
+        st.rerun()
+    with c[1].popover("✏️ Risultato / elimina"):
+        with st.form(f"mod_partita_{pid}"):
+            gf = st.number_input("Gol fatti", min_value=0, step=1, value=int(par["gol_fatti"]))
+            gs_ = st.number_input("Gol subiti", min_value=0, step=1, value=int(par["gol_subiti"]))
+            avv = st.text_input("Avversario", par["avversario"])
+            if st.form_submit_button("💾 Aggiorna partita"):
+                aggiorna("Partite", pid, {"gol_fatti": int(gf), "gol_subiti": int(gs_), "avversario": avv.strip()})
+                st.rerun()
+        if st.checkbox("Confermo: elimina partita e tabellino", key=f"ck_del_p_{pid}") and \
+                st.button("🗑️ Elimina partita", key=f"del_p_{pid}"):
+            for tbid in tb["id"]:
+                elimina("Tabellini", tbid)
+            elimina("Partite", pid)
+            st.session_state.pop("tab_partita", None)
+            st.rerun()
+
+
+def sezione_economiche(t, p):
+    m = stagione_corrente_df("Movimenti")
+    entrate = m[m["tipo"] == "Entrata"]["importo"].sum()
+    uscite = m[m["tipo"] == "Uscita"]["importo"].sum()
+    usc_tess = m[(m["tipo"] == "Uscita") & (m["tesserato_id"] != "")]["importo"].sum()
+    sponsor = m[(m["tipo"] == "Entrata") & ((m["rif_tipo"] == "Sponsor") | (m["categoria"] == "Sponsor"))]["importo"].sum()
+    punti = int(p["punti"].sum()) if len(p) else 0
+    gioc = t[t["tipo"] == "Giocatore"] if len(t) else t
+
+    st.markdown("#### Indici della stagione")
+    c = st.columns(4)
+    kpi(c[0], "Costo per punto", euro(uscite / punti) if punti else "—",
+        f"uscite {euro(uscite)} · {punti} punti", "gold")
+    kpi(c[1], "Peso dei tesserati", f"{(usc_tess / uscite * 100):.0f}%" if uscite else "—",
+        "delle uscite va a giocatori/staff", "neg")
+    kpi(c[2], "Sponsor sulle entrate", f"{(sponsor / entrate * 100):.0f}%" if entrate else "—",
+        f"{euro(sponsor)} da sponsor", "ciano")
+    kpi(c[3], "Costo medio giocatore", euro(gioc["costo_totale"].mean()) if len(gioc) else "—",
+        "speso finora per ognuno", "pos")
+    st.write("")
+
+    if len(t):
+        st.markdown("#### Costo per reparto")
+        rep = t.groupby("reparto").agg(Tesserati=("id", "count"), Usciti=("_out", "sum"),
+                                       Dovuto=("totale", "sum"), Pagato=("pagato", "sum"),
+                                       Extra=("spese_extra", "sum"), Speso=("costo_totale", "sum"),
+                                       Residuo=("residuo", "sum")).reset_index()
+        ordine = {r: i for i, r in enumerate(categorie("REPARTO"))}
+        rep = rep.sort_values("reparto", key=lambda x: x.map(ordine).fillna(99))
+        tot_speso = rep["Speso"].sum()
+        rep["% speso"] = (rep["Speso"] / tot_speso * 100).round(1) if tot_speso else 0.0
+        rep["Usciti"] = rep["Usciti"].astype(int)
+        c1, c2 = st.columns([1.4, 1])
+        with c1:
+            st.dataframe(rep.rename(columns={"reparto": "Reparto", "Dovuto": "Totale dovuto",
+                                             "Extra": "Extra fuori contratto", "Speso": "TOTALE SPESO",
+                                             "Residuo": "Ancora da dare"}),
+                         hide_index=True, width="stretch",
+                         column_config={k: st.column_config.NumberColumn(format="€ %.2f") for k in
+                                        ["Totale dovuto", "Pagato", "Extra fuori contratto", "TOTALE SPESO",
+                                         "Ancora da dare"]} | {"% speso": st.column_config.NumberColumn(format="%.1f%%")})
+        with c2:
+            lunga = rep.melt(id_vars="reparto", value_vars=["Speso", "Residuo"], var_name="Voce", value_name="Euro")
+            lunga["Voce"] = lunga["Voce"].map({"Speso": "Già speso", "Residuo": "Ancora da dare"})
+            lunga["Euro"] = lunga["Euro"].clip(lower=0)
+            ch = alt.Chart(lunga).mark_bar(cornerRadiusEnd=4).encode(
+                y=alt.Y("reparto:N", sort=rep["reparto"].tolist(), title=None),
+                x=alt.X("sum(Euro):Q", title=None, stack="zero"),
+                color=alt.Color("Voce:N", scale=alt.Scale(domain=["Già speso", "Ancora da dare"], range=[ORO, ROSSO]),
+                                legend=alt.Legend(orient="top", title=None)),
+                tooltip=["reparto", "Voce", alt.Tooltip("Euro:Q", format=",.2f")])
+            st.altair_chart(grafico_tema(ch.properties(height=max(200, 34 * len(rep)))), width="stretch")
+
+    if len(gioc):
+        st.markdown("#### Costo e rendimento dei giocatori")
+        g = stat_giocatori(t, p)
+        g = g[g["id"].isin(gioc["id"])].copy()
+        per = lambda num, den: (num / den.where(den > 0)).round(2)
+        g["Costo a presenza"] = per(g["costo_totale"], g["presenze"])
+        g["Costo a gol"] = per(g["costo_totale"], g["gol"])
+        g["Costo a 90'"] = per(g["costo_totale"] * 90, g["minuti"])
+        g = g.sort_values("costo_totale", ascending=False).reset_index(drop=True)
+        g["Nominativo"] = g.apply(lambda r: barrato(r["nominativo"]) if r["_out"] else r["nominativo"], axis=1)
+        cols = {"Nominativo": "Nominativo", "reparto": "Reparto", "costo_totale": "Speso", "presenze": "Presenze",
+                "minuti": "Minuti", "gol": "Gol", "Costo a presenza": "Costo a presenza",
+                "Costo a gol": "Costo a gol", "Costo a 90'": "Costo a 90'"}
+        vis = g[list(cols)].rename(columns=cols)
+        st.dataframe(tabella_rosa(vis, g["_out"].to_dict(),
+                                  ["Speso", "Costo a presenza", "Costo a gol", "Costo a 90'"]),
+                     hide_index=True, width="stretch")
+        st.caption("**Speso** = tutto ciò che il giocatore è costato finora (soldi a lui + strutture). "
+                   "I costi a presenza / gol / 90' minuti si calcolano dai tabellini.")
+        c = st.columns(2)
+        staff = t[t["tipo"] != "Giocatore"]
+        kpi(c[0], "Speso per i giocatori", euro(gioc["costo_totale"].sum()), f"{len(gioc)} giocatori", "pos")
+        kpi(c[1], "Speso per lo staff", euro(staff["costo_totale"].sum()), f"{len(staff)} persone staff", "ciano")
+        st.write("")
+
+    if len(m):
+        st.markdown("#### Andamento della cassa")
+        mm = m.copy()
+        mm["d"] = mm["data"].apply(parse_date)
+        mm = mm.dropna(subset=["d"])
+        mm["ord"] = mm["d"].apply(lambda d: f"{d.year}-{d.month:02d}")
+        mm["mese"] = mm["d"].apply(lambda d: f"{MESI[d.month - 1][:3].upper()} {str(d.year)[2:]}")
+        mm["segno"] = mm["importo"].where(mm["tipo"] == "Entrata", -mm["importo"])
+        cassa = mm.groupby(["ord", "mese"])["segno"].sum().reset_index().sort_values("ord")
+        cassa["Saldo"] = cassa["segno"].cumsum()
+        ch = alt.Chart(cassa).mark_area(line={"color": NEON}, color=alt.Gradient(
+            gradient="linear", stops=[alt.GradientStop(color="rgba(61,255,160,.45)", offset=0),
+                                      alt.GradientStop(color="rgba(61,255,160,0)", offset=1)],
+            x1=1, x2=1, y1=0, y2=1)).encode(
+            x=alt.X("mese:N", sort=cassa["mese"].tolist(), title=None, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("Saldo:Q", title=None), tooltip=["mese", alt.Tooltip("Saldo:Q", format=",.2f")])
+        c1, c2 = st.columns([1.3, 1])
+        with c1:
+            st.altair_chart(grafico_tema(ch.properties(height=260)), width="stretch")
+        with c2:
+            ent = mm[mm["tipo"] == "Entrata"].groupby("categoria")["importo"].sum().sort_values(ascending=False)
+            if len(ent):
+                st.markdown("##### Da dove arrivano i soldi")
+                e = ent.reset_index()
+                ch2 = alt.Chart(e).mark_bar(color=CIANO, cornerRadiusEnd=6, size=14).encode(
+                    y=alt.Y("categoria:N", sort="-x", title=None), x=alt.X("importo:Q", title=None),
+                    tooltip=["categoria", alt.Tooltip("importo:Q", format=",.2f")])
+                st.altair_chart(grafico_tema(ch2.properties(height=max(160, 30 * len(e)))), width="stretch")
+
+    st.markdown("#### Confronto tra stagioni")
+    mov, tes, par = df("Movimenti"), df("Tesserati"), df("Partite")
+    righe = []
+    for stg in sorted(df("Stagioni")["stagione"].tolist()):
+        x = mov[mov["stagione"] == stg]
+        e, u = x[x["tipo"] == "Entrata"]["importo"].sum(), x[x["tipo"] == "Uscita"]["importo"].sum()
+        pp = par[par["stagione"] == stg]
+        pti = int(((pp["gol_fatti"] > pp["gol_subiti"]) * 3 + (pp["gol_fatti"] == pp["gol_subiti"]) * 1).sum()) \
+            if len(pp) else 0
+        tt = tes[tes["stagione"] == stg]
+        righe.append({"Stagione": stg, "Entrate": e, "Uscite": u, "Saldo": e - u,
+                      "Tesserati": len(tt), "Compensi annui pattuiti": tt["compenso_stagione"].sum(),
+                      "Partite": len(pp), "Punti": pti, "Costo per punto": (u / pti) if pti else None})
+    conf = pd.DataFrame(righe)
+    st.dataframe(conf, hide_index=True, width="stretch",
+                 column_config={k: st.column_config.NumberColumn(format="€ %.2f") for k in
+                                ["Entrate", "Uscite", "Saldo", "Compensi annui pattuiti", "Costo per punto"]})
+    if len(conf) > 1:
+        lunga = conf.melt(id_vars="Stagione", value_vars=["Entrate", "Uscite"], var_name="Voce", value_name="Euro")
+        ch = alt.Chart(lunga).mark_bar(cornerRadiusTopLeft=6, cornerRadiusTopRight=6, size=22).encode(
+            x=alt.X("Stagione:N", title=None, axis=alt.Axis(labelAngle=0)), xOffset="Voce:N",
+            y=alt.Y("Euro:Q", title=None),
+            color=alt.Color("Voce:N", scale=alt.Scale(domain=["Entrate", "Uscite"], range=[NEON, ROSSO]),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=["Stagione", "Voce", alt.Tooltip("Euro:Q", format=",.2f")])
+        st.altair_chart(grafico_tema(ch.properties(height=260)), width="stretch")
+    st.download_button("⬇️ Scarica statistiche economiche (Excel)",
+                       to_excel({"Confronto stagioni": conf}),
+                       f"statistiche_economiche_{oggi().isoformat()}.xlsx")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -2391,7 +2952,8 @@ def main():
 
     {"Panoramica": pagina_panoramica, "Rosa & Staff": pagina_rosa, "Cassa & Pagamenti": pagina_cassa_pagamenti,
      "Fornitori & Fatture": pagina_fatture, "Sponsor": pagina_sponsor,
-     "Scadenze": pagina_scadenze, "Impostazioni": pagina_impostazioni}[pagina]()
+     "Scadenze": pagina_scadenze, "Impostazioni": pagina_impostazioni,
+     "Statistiche": pagina_statistiche}[pagina]()
 
 
 main()
