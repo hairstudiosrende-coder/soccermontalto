@@ -254,8 +254,18 @@ def book():
     return gc.open_by_key(sid)
 
 
-@st.cache_resource(show_spinner="Preparo il foglio Google…")
+def _schema():
+    """Impronta della struttura dei fogli: se aggiungo fogli o colonne nel codice cambia,
+    e la struttura in memoria viene ricontrollata (crea da sola i fogli nuovi)."""
+    return tuple((n, tuple(c)) for n, c in SHEETS.items())
+
+
 def struttura():
+    return _struttura(_schema())
+
+
+@st.cache_resource(show_spinner="Preparo il foglio Google…")
+def _struttura(schema_fogli):
     """Controlla TUTTI i fogli con 2 sole richieste e crea solo ciò che manca.
     Restituisce (worksheets, intestazioni)."""
     sh = book()
@@ -296,6 +306,8 @@ def intestazione(nome):
 @st.cache_data(ttl=300, show_spinner=False)
 def leggi_tutto():
     """Una sola chiamata a Google per leggere tutti i fogli."""
+    if any(n not in struttura()[0] for n in SHEETS):     # sicurezza: fogli mancanti → ricontrollo
+        _struttura.clear()
     struttura()
     nomi = list(SHEETS.keys())
     res = book().values_batch_get(
